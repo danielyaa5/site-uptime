@@ -4,10 +4,13 @@
 //
 // Locally, `node uptime.cjs` prints the results and exits nonzero for a real failure. In GitHub Actions (GITHUB_TOKEN and
 // GITHUB_REPOSITORY set) it also opens an issue that mentions the owner when a check fails, keeps that
-// issue's status current while checks keep failing, and comments and closes it once every check passes.
+// issue's status current while checks keep failing, and comments and closes it once every check passes. A check that starts
+// failing while the issue is already open gets its own comment that mentions the owner, so one long-running failure can't hide
+// a new one. The issue body keeps a hidden list of the checks already alerted on.
 // UPTIME_TEST_ALERT=true adds a pretend failure, to test the issue and its email, without failing a healthy run.
 // With SLACK_WEBHOOK_URL set (the #alerts-danielyakobian-com incoming webhook, a repository secret), it also posts to Slack when it
-// opens the issue and when it closes it, not on the updates in between. A failed Slack post never stops the issue work.
+// opens the issue, when a new check starts failing, and when it closes the issue, not on the updates in between. A failed Slack
+// post never stops the issue work, and a failed GitHub call during a real outage still posts to Slack.
 //
 // The analytics checks confirm that each home page and the analytics.js it loads agree: the script is the version the page asks
 // for, tags events with that version, and sends to the expected PostHog project. Because they compare live pages with the live
@@ -26,8 +29,15 @@ const TITLE = 'Site check failed';
 const OWNER = 'danielyaa5';
 const ATTEMPTS = Number(process.env.UPTIME_ATTEMPTS || 3);
 const RETRY_WAIT_MS = Number(process.env.UPTIME_RETRY_WAIT_MS || 20000);
+// Waits between tries of a GitHub or Slack call that failed.
+const API_RETRY_WAIT_MS = Number(process.env.UPTIME_API_RETRY_WAIT_MS || 5000);
 const TIMEOUT_MS = 20000;
 const CERT_MIN_DAYS = 14;
+// GitHub refuses issue titles longer than 256 characters.
+const TITLE_MAX = 256;
+// Hosts whose certificates are checked: every https origin above, unless the tests name a fixture host.
+const TLS_HOSTS = (process.env.UPTIME_TLS_HOSTS ?? [SITE, WWW, CMS].filter(origin => origin.startsWith('https:'))
+  .map(origin => new URL(origin).hostname).join(',')).split(',').filter(Boolean);
 
 // Each home page loads /analytics.js?v=N from its own origin. Fetch the page, then the script at that exact URL, and check that
 // they agree. Both are fetched again on every attempt, so a retry never judges an earlier answer. The script is read as text
@@ -56,9 +66,10 @@ function analyticsVersionCheck(name, origin) {
 
 const CHECKS = [
   { name: 'Home page', url: `${SITE}/`, status: [200], includes: 'Daniel Yakobian' },
-  { name: 'Resume', url: `${SITE}/resume/`, status: [200], includes: 'Daniel Yakobian' },
-  { name: 'Motorcycle rentals', url: `${SITE}/motorcycle-rentals/`, status: [200], includes: 'Daniel Yakobian' },
-  { name: 'Blog', url: `${SITE}/blog/`, status: [200], includes: 'Daniel Yakobian' },
+  // Each page's own title, so a rewrite that serves the home page in its place fails.
+  { name: 'Resume', url: `${SITE}/resume/`, status: [200], includes: 'Resume | Daniel Yakobian' },
+  { name: 'Motorcycle rentals', url: `${SITE}/motorcycle-rentals/`, status: [200], includes: 'Motorcycle Rentals | Daniel Yakobian' },
+  { name: 'Blog', url: `${SITE}/blog/`, status: [200], includes: 'Blog | Daniel Yakobian' },
   { name: 'Cloud Media Shrinker', url: `${CMS}/`, status: [200], includes: 'Cloud Media Shrinker: Decimate your iCloud storage' },
   { name: 'Cloud Media Shrinker help', url: `${CMS}/help/`, status: [200], includes: 'How to use Cloud Media Shrinker' },
   { name: 'Cloud Media Shrinker what\'s new', url: `${CMS}/whats-new/`, status: [200], includes: 'What&#x27;s new in Cloud Media Shrinker' },
@@ -110,20 +121,23 @@ async function fetchCheck(check) {
   return { ok: true, ms, detail: `${response.status} in ${ms} ms` };
 }
 
+// An untrusted, expired or wrong-host certificate fails the handshake itself, so it arrives as an error with its reason.
 function certificateCheck(host) {
   return new Promise(resolve => {
     const started = Date.now();
+    let settled = false;
+    const finish = result => { if (!settled) { settled = true; resolve({ ms: Date.now() - started, ...result }); } };
     const socket = tls.connect({ host, port: 443, servername: host, timeout: TIMEOUT_MS }, () => {
       const cert = socket.getPeerCertificate();
       socket.end();
-      const days = Math.floor((new Date(cert.valid_to) - Date.now()) / 86400000);
-      const ms = Date.now() - started;
-      if (!socket.authorized) resolve({ ok: false, ms, detail: `certificate isn't trusted (${socket.authorizationError})` });
-      else if (days < CERT_MIN_DAYS) resolve({ ok: false, ms, detail: `certificate expires in ${days} days (${cert.valid_to})` });
-      else resolve({ ok: true, ms, detail: `valid for ${days} more days` });
+      const days = Math.floor((new Date(cert?.valid_to) - Date.now()) / 86400000);
+      if (!Number.isFinite(days)) finish({ ok: false, detail: 'certificate has no readable expiry date' });
+      else if (days < CERT_MIN_DAYS) finish({ ok: false, detail: `certificate expires in ${days} days (${cert.valid_to})` });
+      else finish({ ok: true, detail: `valid for ${days} more days` });
     });
-    socket.on('timeout', () => { socket.destroy(); resolve({ ok: false, ms: TIMEOUT_MS, detail: 'TLS connection timed out' }); });
-    socket.on('error', error => resolve({ ok: false, ms: Date.now() - started, detail: `TLS connection failed (${error.code || error.message})` }));
+    socket.on('timeout', () => { socket.destroy(); finish({ ok: false, ms: TIMEOUT_MS, detail: 'TLS connection timed out' }); });
+    socket.on('error', error => finish({ ok: false, detail: `TLS connection failed (${error.code || error.message})` }));
+    socket.on('close', () => finish({ ok: false, detail: 'TLS connection closed before the handshake finished' }));
   });
 }
 
@@ -141,41 +155,82 @@ async function run(check) {
   return { name: check.name, url: check.url, ...result };
 }
 
+// GET and PATCH are tried up to 3 times on a network error, timeout or 5xx answer. POST is tried once, so a slow answer can't
+// turn into a second issue or comment.
 async function github(method, path, body) {
   const api = process.env.GITHUB_API_URL || 'https://api.github.com';
-  const response = await fetch(`${api}/repos/${process.env.GITHUB_REPOSITORY}${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'Content-Type': 'application/json',
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (!response.ok) throw new Error(`GitHub ${method} ${path} answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
-  return response.status === 204 ? null : response.json();
-}
-
-async function slack(text) {
-  if (!process.env.SLACK_WEBHOOK_URL) return;
-  try {
-    const response = await fetch(process.env.SLACK_WEBHOOK_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, unfurl_links: false }),
-    });
-    console.log(response.ok ? 'Posted to Slack' : `::warning title=Slack post failed::HTTP ${response.status}`);
-  } catch (error) {
-    console.log(`::warning title=Slack post failed::${error.message}`);
+  const tries = method === 'POST' ? 1 : 3;
+  for (let attempt = 1; ; attempt++) {
+    let response;
+    try {
+      response = await fetch(`${api}/repos/${process.env.GITHUB_REPOSITORY}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'Content-Type': 'application/json',
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    } catch (error) {
+      if (attempt >= tries) throw error;
+      await sleep(API_RETRY_WAIT_MS);
+      continue;
+    }
+    if (response.status >= 500 && attempt < tries) {
+      await sleep(API_RETRY_WAIT_MS);
+      continue;
+    }
+    if (!response.ok) throw new Error(`GitHub ${method} ${path} answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
+    return response.status === 204 ? null : response.json();
   }
 }
+
+// Tried twice. A retry after a slow answer can post twice, which is better than not at all.
+async function slack(text) {
+  if (!process.env.SLACK_WEBHOOK_URL) return;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await fetch(process.env.SLACK_WEBHOOK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, unfurl_links: false }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (response.ok) return void console.log('Posted to Slack');
+      console.log(`::warning title=Slack post failed::HTTP ${response.status}`);
+    } catch (error) {
+      console.log(`::warning title=Slack post failed::${error.message}`);
+    }
+    if (attempt < 2) await sleep(API_RETRY_WAIT_MS);
+  }
+}
+
+// The hosts these results are about, for alert text.
+function hostsOf(results) {
+  const hosts = [...new Set(results.map(r => new URL(r.url).hostname))];
+  return hosts.length > 1 ? `${hosts.slice(0, -1).join(', ')} and ${hosts.at(-1)}` : hosts[0];
+}
+
+// The issue title names the first few failing checks and counts the rest, within GitHub's limit.
+function titleFor(failures) {
+  const names = failures.map(r => r.name);
+  const title = `${TITLE}: ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}`;
+  return title.length > TITLE_MAX ? `${title.slice(0, TITLE_MAX - 1)}…` : title;
+}
+
+// The checks already alerted on are kept in a hidden comment at the end of the issue body.
+const ALERTED = /<!-- alerted: (.*?) -->/;
+const alertedIn = issue => issue.body?.match(ALERTED)?.[1].split('|').filter(Boolean) ?? [];
+const withAlerted = (body, names) => `${body}\n<!-- alerted: ${names.join('|')} -->\n`;
 
 function report(results, now, runUrl) {
   const failed = results.filter(r => !r.ok);
   const lines = [
     failed.length
-      ? `@${OWNER} ${failed.length === 1 ? 'a check is' : `${failed.length} checks are`} failing on ${SITE.replace(/^https?:\/\//, '')} as of ${now}.`
+      ? `@${OWNER} ${failed.length === 1 ? 'a check is' : `${failed.length} checks are`} failing on ${hostsOf(failed)} as of ${now}.`
       : `Every check passes as of ${now}.`,
     '',
     '| Check | Result |',
@@ -189,10 +244,7 @@ function report(results, now, runUrl) {
 }
 
 (async () => {
-  const host = new URL(SITE).hostname;
-  const checks = [...CHECKS];
-  if (SITE.startsWith('https:')) checks.push({ name: 'TLS certificate', url: `${SITE}/`, run: () => certificateCheck(host) });
-  if (CMS.startsWith('https:')) checks.push({ name: 'Cloud Media Shrinker TLS certificate', url: `${CMS}/`, run: () => certificateCheck(new URL(CMS).hostname) });
+  const checks = [...CHECKS, ...TLS_HOSTS.map(host => ({ name: `${host} TLS certificate`, url: `https://${host}/`, run: () => certificateCheck(host) }))];
   const results = await Promise.all(checks.map(run));
   const realFailed = results.filter(r => !r.ok);
   const realFailure = realFailed.length > 0;
@@ -206,34 +258,56 @@ function report(results, now, runUrl) {
 
   const now = new Date().toISOString().replace(/\.\d+Z$/, ' UTC').replace('T', ' ');
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : '';
+  const runLink = runUrl ? ` · <${runUrl}|run>` : '';
   const body = report(results, now, runUrl);
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${body}\n`);
   // Setting the eventual exit status lets all issue and notification work finish, including local runs.
   if (realFailure) process.exitCode = 1;
   if (!process.env.GITHUB_TOKEN || !process.env.GITHUB_REPOSITORY) return;
 
-  const issues = await github('GET', `/issues?state=open&per_page=100&creator=${encodeURIComponent('github-actions[bot]')}`);
-  const open = issues.find(issue => !issue.pull_request && issue.title.startsWith(TITLE));
-  if (failed.length && !open) {
-    const title = syntheticOnly ? `${TITLE} (test, not a real outage)` : `${TITLE}: ${realFailed.map(r => r.name).join(', ')}`;
-    const issue = await github('POST', '/issues', { title, body });
-    console.log(`Opened issue #${issue.number}: ${issue.html_url}`);
-    const what = realFailed.map(r => `${r.name} (${r.detail})`).join(', ');
-    await slack(syntheticOnly
-      ? `:test_tube: Uptime alert test, not a real outage. <${issue.html_url}|Issue #${issue.number}> closes on the next run.`
-      : `:red_circle: ${host} check failing: ${what}. <${issue.html_url}|Issue #${issue.number}>${runUrl ? ` · <${runUrl}|run>` : ''}`);
-  } else if (failed.length) {
-    await github('PATCH', `/issues/${open.number}`, {
-      body,
-      ...(realFailure && open.title === `${TITLE} (test, not a real outage)`
-        ? { title: `${TITLE}: ${realFailed.map(r => r.name).join(', ')}` } : {}),
-    });
-    console.log(`Updated issue #${open.number}`);
-  } else if (open) {
-    await github('POST', `/issues/${open.number}/comments`, { body: `Back up: ${body}` });
-    await github('PATCH', `/issues/${open.number}`, { state: 'closed', state_reason: 'completed' });
-    console.log(`Closed issue #${open.number}`);
-    await slack(`:large_green_circle: ${host} is back up: all ${results.length} checks pass. Closed <${open.html_url}|issue #${open.number}>.`);
+  const describe = list => list.map(r => `${r.name} (${r.detail})`).join(', ');
+  const realNames = realFailed.map(r => r.name);
+  let alertedSlack = false;
+  try {
+    const issues = await github('GET', `/issues?state=open&per_page=100&creator=${encodeURIComponent('github-actions[bot]')}`);
+    const open = issues.find(issue => !issue.pull_request && issue.title.startsWith(TITLE));
+    if (failed.length && !open) {
+      const title = syntheticOnly ? `${TITLE} (test, not a real outage)` : titleFor(realFailed);
+      const issue = await github('POST', '/issues', { title, body: withAlerted(body, realNames) });
+      console.log(`Opened issue #${issue.number}: ${issue.html_url}`);
+      alertedSlack = true;
+      await slack(syntheticOnly
+        ? `:test_tube: Uptime alert test, not a real outage. <${issue.html_url}|Issue #${issue.number}> closes on the next run.`
+        : `:red_circle: Failing on ${hostsOf(realFailed)}: ${describe(realFailed)}. <${issue.html_url}|Issue #${issue.number}>${runLink}`);
+    } else if (failed.length) {
+      // A test issue lists no checks, so a real failure while it is open counts as new and alerts.
+      const wasTest = open.title === `${TITLE} (test, not a real outage)`;
+      const alerted = alertedIn(open);
+      const newFailures = realFailed.filter(r => !alerted.includes(r.name));
+      const title = realFailure ? titleFor(realFailed) : open.title;
+      await github('PATCH', `/issues/${open.number}`, {
+        body: withAlerted(body, [...new Set([...alerted, ...realNames])]),
+        ...(title !== open.title ? { title } : {}),
+      });
+      console.log(`Updated issue #${open.number}`);
+      if (newFailures.length) {
+        const lead = wasTest ? 'This is now a real outage' : 'Now also failing';
+        await github('POST', `/issues/${open.number}/comments`, { body: `@${OWNER} ${lead}: ${describe(newFailures)}.` });
+        alertedSlack = true;
+        await slack(`:red_circle: ${lead} on ${hostsOf(newFailures)}: ${describe(newFailures)}. <${open.html_url}|Issue #${open.number}>${runLink}`);
+      }
+    } else if (open) {
+      await github('POST', `/issues/${open.number}/comments`, { body: `Back up: ${body}` });
+      await github('PATCH', `/issues/${open.number}`, { state: 'closed', state_reason: 'completed' });
+      console.log(`Closed issue #${open.number}`);
+      await slack(`:large_green_circle: ${hostsOf([{ url: SITE }, { url: CMS }])} are back up: all ${results.length} checks pass. Closed <${open.html_url}|issue #${open.number}>.`);
+    }
+  } catch (error) {
+    // GitHub failing must not silence a real outage. This posts on every run until GitHub answers again.
+    if (realFailure && !alertedSlack) {
+      await slack(`:red_circle: Failing on ${hostsOf(realFailed)}: ${describe(realFailed)}. The alert issue couldn't be updated${runLink}`);
+    }
+    throw error;
   }
 })().catch(error => {
   console.error(error);

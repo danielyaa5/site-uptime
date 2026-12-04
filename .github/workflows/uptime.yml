@@ -1,8 +1,9 @@
 name: Uptime check
 
 # Every 15 minutes, checks that danielyakobian.com and cloudmediashrinker.com answer as expected.
-# A failure opens one issue that mentions the owner (so GitHub emails them) and posts to Slack #alerts-danielyakobian-com;
-# it closes itself, with a Slack "back up" post, when checks pass. See uptime.cjs and README.md.
+# A failure opens one issue that mentions the owner (so GitHub emails them) and posts to Slack #alerts-danielyakobian-com.
+# A check that starts failing while the issue is open alerts again the same way. The issue closes itself, with a Slack
+# "back up" post, when checks pass. See uptime.cjs and README.md.
 on:
   schedule:
     - cron: '4,19,34,49 * * * *'
@@ -22,7 +23,8 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Retries can add up when everything is slow: about 3 minutes of site checks plus GitHub and Slack calls.
+    timeout-minutes: 8
     permissions:
       contents: read
       issues: write

@@ -14,8 +14,13 @@ const TOKEN = fs.readFileSync(script, 'utf8').match(/^const TOKEN = '(phc_[A-Za-
 assert.ok(TOKEN, 'uptime.cjs defines the PostHog project key');
 const configPath = `/dy-relay/array/${TOKEN}/config/`;
 
-// Stand-ins for the live pages. The fixture serves cloudmediashrinker.com under /cms/.
-const sitePages = ['/', '/resume/', '/motorcycle-rentals/', '/blog/'];
+// Stand-ins for the live pages, by path and title. The fixture serves cloudmediashrinker.com under /cms/.
+const sitePages = [
+  ['/', 'Daniel Yakobian'],
+  ['/resume/', 'Resume | Daniel Yakobian'],
+  ['/motorcycle-rentals/', 'Motorcycle Rentals | Daniel Yakobian'],
+  ['/blog/', 'Blog | Daniel Yakobian'],
+];
 const cmsPages = [
   ['/cms/', 'Cloud Media Shrinker: Decimate your iCloud storage'],
   ['/cms/help/', 'How to use Cloud Media Shrinker'],
@@ -46,26 +51,56 @@ const analyticsScript = ({ version = '7', token = TOKEN, marker = 'analytics_ver
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'uptime-fixtures-'));
 const guard = path.join(temp, 'loopback-only.cjs');
 fs.writeFileSync(guard, `
+const { EventEmitter } = require('node:events');
 const nativeFetch = global.fetch;
 global.fetch = (url, options = {}) => {
-  if (new URL(url).origin !== process.env.FIXTURE_ORIGIN) {
+  const target = new URL(url);
+  if (target.origin !== process.env.FIXTURE_ORIGIN) {
     console.error('FORBIDDEN_EXTERNAL_REQUEST', String(url));
     throw new Error('fixture blocked an external request');
+  }
+  // Site checks must never follow redirects on their own.
+  if (!target.pathname.startsWith('/github/') && target.pathname !== '/slack' && options.redirect !== 'manual') {
+    console.error('REDIRECT_NOT_MANUAL', String(url));
   }
   // Never allow an internal redirect to evade this origin check.
   return nativeFetch(url, { ...options, redirect: 'manual' });
 };
-require('node:tls').connect = () => {
-  console.error('FORBIDDEN_EXTERNAL_REQUEST TLS');
-  throw new Error('fixture blocked TLS');
+// A pretend TLS handshake for the one fixture host, set by FIXTURE_TLS. Every other TLS connection is blocked.
+require('node:tls').connect = (options, onSecure) => {
+  const mode = process.env.FIXTURE_TLS;
+  if (!mode || options.host !== 'tls.fixture.invalid') {
+    console.error('FORBIDDEN_EXTERNAL_REQUEST TLS', options.host);
+    throw new Error('fixture blocked TLS');
+  }
+  const socket = new EventEmitter();
+  socket.end = () => {};
+  socket.destroy = () => {};
+  const days = { valid: 90, expiring: 5 }[mode];
+  socket.getPeerCertificate = () => (days ? { valid_to: new Date(Date.now() + days * 86400000).toUTCString() } : {});
+  setImmediate(() => {
+    if (mode === 'untrusted') socket.emit('error', Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' }));
+    else if (mode === 'closed') socket.emit('close');
+    else onSecure();
+  });
+  return socket;
 };
 `);
 
 async function fixture(options = {}) {
   const requests = [];
-  const existing = { number: 41, title: options.openTest ? 'Site check failed (test, not a real outage)' : 'Site check failed: previous outage', html_url: 'https://github.invalid/issues/41' };
+  const alerted = options.openTest ? [] : options.alerted || ['Home page', 'Analytics version'];
+  const existing = {
+    number: 41,
+    title: options.openTest ? 'Site check failed (test, not a real outage)' : 'Site check failed: previous outage',
+    body: `Earlier report\n<!-- alerted: ${alerted.join('|')} -->\n`,
+    html_url: 'https://github.invalid/issues/41',
+  };
+  // A pull request titled like an alert, which the monitor must skip.
+  const pullRequest = { number: 7, title: 'Site check failed: not from the monitor', pull_request: {}, html_url: 'https://github.invalid/pull/7' };
   let origin;
   let flaked = false;
+  let githubFlaked = false;
   const server = http.createServer(async (request, response) => {
     let text = '';
     for await (const chunk of request) text += chunk;
@@ -79,7 +114,16 @@ async function fixture(options = {}) {
     };
     if (url.pathname.startsWith('/github/')) {
       if (options.githubFailure) return reply(500, { error: 'fixture failure' });
-      if (request.method === 'GET') return reply(200, options.open ? [existing] : []);
+      if (options.githubFlaky && !githubFlaked) {
+        githubFlaked = true;
+        return reply(502, { error: 'fixture blip' });
+      }
+      // GitHub refuses titles over 256 characters.
+      if (entry.body?.title && entry.body.title.length > 256) return reply(422, { message: 'title is too long (maximum is 256 characters)' });
+      if (request.method === 'GET') {
+        assert.equal(url.searchParams.get('creator'), 'github-actions[bot]');
+        return reply(200, options.open ? [pullRequest, existing] : [pullRequest]);
+      }
       if (request.method === 'POST' && url.pathname.endsWith('/issues')) return reply(201, existing);
       return reply(200, {});
     }
@@ -87,6 +131,7 @@ async function fixture(options = {}) {
       // Force the monitor to await the notification before it can exit.
       return setTimeout(() => reply(options.slackFailure ? 500 : 200, 'ok'), 30);
     }
+    if (options.failAll) return reply(503, 'fixture outage');
     if (url.pathname === options.failPath) return reply(options.failStatus || 503, options.failBody || 'fixture outage');
     // Fails only the first request to this path, like a brief blip.
     if (url.pathname === options.flakyPath && !flaked) {
@@ -112,7 +157,8 @@ async function fixture(options = {}) {
     const version = home ? options.pageVersion : undefined;
     const cms = cmsPages.find(([pagePath]) => pagePath === url.pathname);
     if (cms) return reply(200, page(cms[1], { version }));
-    if (sitePages.includes(url.pathname)) return reply(200, page('Daniel Yakobian', { version, scriptTag: !(url.pathname === '/' && options.noScriptTag) }));
+    const sitePage = sitePages.find(([pagePath]) => pagePath === url.pathname);
+    if (sitePage) return reply(200, page(sitePage[1], { version, scriptTag: !(url.pathname === '/' && options.noScriptTag) }));
     return reply(404, 'unknown fixture route');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -127,6 +173,9 @@ async function fixture(options = {}) {
       UPTIME_CMS: `${origin}/cms`,
       UPTIME_ATTEMPTS: String(options.attempts || 1),
       UPTIME_RETRY_WAIT_MS: '0',
+      UPTIME_API_RETRY_WAIT_MS: '0',
+      UPTIME_TLS_HOSTS: options.tls ? 'tls.fixture.invalid' : '',
+      FIXTURE_TLS: options.tls || '',
       UPTIME_TEST_ALERT: String(Boolean(options.synthetic)),
       GITHUB_STEP_SUMMARY: summary,
       ...(options.local ? {} : {
@@ -148,7 +197,7 @@ async function fixture(options = {}) {
       child.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal, output }); });
     });
     assert.equal(result.signal, null, result.output);
-    assert.doesNotMatch(result.output, /FORBIDDEN_EXTERNAL_REQUEST/, result.output);
+    assert.doesNotMatch(result.output, /FORBIDDEN_EXTERNAL_REQUEST|REDIRECT_NOT_MANUAL/, result.output);
     assert.ok(requests.every(request => request.replied), 'all requested notifications finish before process exit');
     return { ...result, requests, summary: fs.readFileSync(summary, 'utf8') };
   } finally {
@@ -182,15 +231,35 @@ async function check(name, options, expectedCode, inspect = () => {}) {
     assert.match(result.summary, /Every check passes/);
   });
   await check('real failure opens issue and completes Slack before failed exit', { failPath: '/' }, 1, result => {
+    // The open pull request titled like an alert was skipped, so a new issue was opened.
     assert.deepEqual(mutations(result).map(r => [r.method, r.path]), [['POST', '/github/repos/fixture/site/issues']]);
-    assert.match(mutations(result)[0].body.title, /Home page/);
-    assert.match(notifications(result)[0].body.text, /:red_circle:/);
+    assert.equal(mutations(result)[0].body.title, 'Site check failed: Home page, Analytics version');
+    assert.match(mutations(result)[0].body.body, /@danielyaa5 2 checks are failing/);
+    assert.match(mutations(result)[0].body.body, /<!-- alerted: Home page\|Analytics version -->/);
+    assert.match(notifications(result)[0].body.text, /^:red_circle: Failing on 127\.0\.0\.1: Home page \(answered 503/);
     assert.match(result.output, /Posted to Slack/);
     assert.match(result.summary, /Home page/);
   });
   await check('continued failure updates issue without another notification', { failPath: '/', open: true }, 1, result => {
     assert.deepEqual(mutations(result).map(r => [r.method, r.path]), [['PATCH', '/github/repos/fixture/site/issues/41']]);
+    assert.equal(mutations(result)[0].body.title, 'Site check failed: Home page, Analytics version');
+    assert.match(mutations(result)[0].body.body, /<!-- alerted: Home page\|Analytics version -->/);
     assert.equal(notifications(result).length, 0);
+  });
+  await check('a new failure while an issue is open alerts again', { failPath: '/', open: true, alerted: ['Blog'] }, 1, result => {
+    assert.deepEqual(mutations(result).map(r => [r.method, r.path]), [
+      ['PATCH', '/github/repos/fixture/site/issues/41'], ['POST', '/github/repos/fixture/site/issues/41/comments'],
+    ]);
+    assert.match(mutations(result)[0].body.body, /<!-- alerted: Blog\|Home page\|Analytics version -->/);
+    assert.match(mutations(result)[1].body.body, /^@danielyaa5 Now also failing: Home page \(answered 503/);
+    assert.equal(notifications(result).length, 1);
+    assert.match(notifications(result)[0].body.text, /^:red_circle: Now also failing on 127\.0\.0\.1: Home page/);
+  });
+  await check('total outage keeps the issue title within GitHub\'s limit', { failAll: true }, 1, result => {
+    const title = mutations(result)[0].body.title;
+    assert.ok(title.length <= 256, title);
+    assert.match(title, /^Site check failed: Home page, Resume, Motorcycle rentals and \d+ more$/);
+    assert.match(notifications(result)[0].body.text, /:red_circle:/);
   });
   await check('recovery comments, closes issue, and notifies', { open: true }, 0, result => {
     assert.deepEqual(mutations(result).map(r => [r.method, r.path]), [
@@ -212,10 +281,11 @@ async function check(name, options, expectedCode, inspect = () => {}) {
     assert.doesNotMatch(mutations(result)[0].body.title, /\(test, not a real outage\)/);
     assert.match(notifications(result)[0].body.text, /:red_circle:/);
   });
-  await check('real failure removes existing synthetic issue label', { open: true, openTest: true, failPath: '/' }, 1, result => {
+  await check('real failure while a test issue is open relabels it and alerts', { open: true, openTest: true, failPath: '/' }, 1, result => {
     // The home page failing also fails the analytics check, which starts from the home page.
     assert.equal(mutations(result)[0].body.title, 'Site check failed: Home page, Analytics version');
-    assert.equal(notifications(result).length, 0);
+    assert.match(mutations(result)[1].body.body, /^@danielyaa5 This is now a real outage: Home page/);
+    assert.match(notifications(result)[0].body.text, /^:red_circle: This is now a real outage on 127\.0\.0\.1: Home page/);
   });
   await check('local synthetic-only alert succeeds', { local: true, synthetic: true }, 0);
   await check('local real plus synthetic failure fails', { local: true, synthetic: true, failPath: '/' }, 1);
@@ -224,7 +294,43 @@ async function check(name, options, expectedCode, inspect = () => {}) {
     assert.match(result.output, /Slack post failed/);
   });
   await check('Slack failure does not fail healthy recovery', { open: true, slackFailure: true }, 0);
-  await check('GitHub failure remains a failed run', { githubFailure: true }, 1);
+  await check('GitHub failure remains a failed run after retries', { githubFailure: true }, 1, result => {
+    assert.equal(result.requests.filter(r => r.path.startsWith('/github/') && r.method === 'GET').length, 3);
+    assert.equal(notifications(result).length, 0);
+  });
+  await check('GitHub failure during a real outage still posts to Slack', { githubFailure: true, failPath: '/' }, 1, result => {
+    assert.equal(notifications(result).length, 1);
+    assert.match(notifications(result)[0].body.text, /^:red_circle: Failing on 127\.0\.0\.1: Home page.*The alert issue couldn't be updated/);
+  });
+  await check('a brief GitHub error is retried', { githubFlaky: true, failPath: '/' }, 1, result => {
+    assert.equal(result.requests.filter(r => r.path.startsWith('/github/') && r.method === 'GET').length, 2);
+    assert.deepEqual(mutations(result).map(r => [r.method, r.path]), [['POST', '/github/repos/fixture/site/issues']]);
+    assert.equal(notifications(result).length, 1);
+  });
+  await check('a failure on every attempt fails after all attempts', { local: true, attempts: 3, failPath: '/resume/' }, 1, result => {
+    assert.equal(requestsTo(result, '/resume/').length, 3);
+    assert.match(result.output, /FAIL Resume: answered 503/);
+  });
+  for (const [url, title] of sitePages.slice(1)) {
+    await check(`${url} must be its own page, not the home page`, { local: true, failPath: url, failStatus: 200, failBody: page('Daniel Yakobian') }, 1, result => {
+      assert.match(result.output, new RegExp(`page doesn't contain "${title.replace(/[|]/g, '\\$&')}"`));
+    });
+  }
+  await check('a valid certificate passes', { local: true, tls: 'valid' }, 0, result => {
+    assert.match(result.output, /ok {3}tls\.fixture\.invalid TLS certificate: valid for (89|90) more days/);
+  });
+  await check('a certificate close to expiry fails', { local: true, tls: 'expiring' }, 1, result => {
+    assert.match(result.output, /FAIL tls\.fixture\.invalid TLS certificate: certificate expires in [45] days/);
+  });
+  await check('a certificate without an expiry date fails', { local: true, tls: 'undated' }, 1, result => {
+    assert.match(result.output, /FAIL tls\.fixture\.invalid TLS certificate: certificate has no readable expiry date/);
+  });
+  await check('an untrusted certificate fails with its reason', { local: true, tls: 'untrusted' }, 1, result => {
+    assert.match(result.output, /FAIL tls\.fixture\.invalid TLS certificate: TLS connection failed \(CERT_HAS_EXPIRED\)/);
+  });
+  await check('a TLS connection that closes early fails instead of hanging', { local: true, tls: 'closed' }, 1, result => {
+    assert.match(result.output, /FAIL tls\.fixture\.invalid TLS certificate: TLS connection closed before the handshake finished/);
+  });
   for (const [url] of cmsPages) {
     await check(`${url} rejects failed status`, { local: true, failPath: url }, 1);
     await check(`${url} rejects wrong content`, { local: true, failPath: url, failStatus: 200, failBody: 'Daniel Yakobian fallback page' }, 1);
