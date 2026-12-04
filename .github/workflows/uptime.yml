@@ -1,0 +1,43 @@
+name: Uptime check
+
+# Every 15 minutes, checks that danielyakobian.com and cloudmediashrinker.com answer as expected.
+# A failure opens one issue that mentions the owner (so GitHub emails them) and posts to Slack #alerts-danielyakobian-com.
+# A check that starts failing while the issue is open alerts again the same way. The issue closes itself, with a Slack
+# "back up" post, when checks pass. See uptime.cjs and README.md.
+on:
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: Add a pretend failure to test the alert issue and email
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Retries can add up when everything is slow: about 3 minutes of site checks plus GitHub and Slack calls.
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+      - name: Check the sites
+        run: node uptime.cjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPTIME_TEST_ALERT: ${{ inputs.test_alert }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_ALERTS_WEBHOOK }}
